@@ -4908,6 +4908,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	if sealedTask {
 		cands, pl = s.sealedReaders(cands, pl, sealers)
 	}
+	handoff := codexHandoff(r, from, body, call.Kind, asked, cands, pl)
 	// a compaction a provider set to compact natively sealed goes only to
 	// the key or account that sealed it, or is refused saying so: never
 	// to another, to be refused, dropped or summarised (#1099). Codex's
@@ -4915,21 +4916,23 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	var checkpoint *checkpointWriter
 	if from == provider.Responses {
 		if cp, ok := checkpointOf(body); ok {
-			checkpoint = &cp
 			hideName(r.Context(), cp.Who)
-			kept, keptPl, left := checkpointReaders(cands, pl, cp)
-			if !left && compactionAside(call.Kind, asked) {
-				// a call beside the conversation (an approval's review, a
-				// memory, a subagent) on a model its writer doesn't serve:
-				// asked without the seal, which no other can read (echo_ts:
-				// a Copilot compaction sent to codex-auto-review, refused
-				// as invalid_encrypted_content every review). The
-				// conversation's own turns are still held to the writer
-				if b, ok := withoutCompaction(body); ok {
-					body, checkpoint, left = b, nil, true
-					kept, keptPl = cands, pl
-					if p, ok := withoutCompaction(plain); ok {
-						plain = p
+			var kept []candidate
+			var keptPl planned
+			var left bool
+			if handoff != nil && cp.Provider == "codex" {
+				kept, keptPl, left = codexHandoffCandidates(cands, pl, cp)
+			} else {
+				checkpoint = &cp
+				kept, keptPl, left = checkpointReaders(cands, pl, cp)
+				if !left && compactionAside(call.Kind, asked) {
+					// A call beside the conversation can go without the seal.
+					if b, ok := withoutCompaction(body); ok {
+						body, checkpoint, left = b, nil, true
+						kept, keptPl = cands, pl
+						if p, ok := withoutCompaction(plain); ok {
+							plain = p
+						}
 					}
 				}
 			}
@@ -5276,7 +5279,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// described instead.
 	// Described only when such a member is tried: a rule that sends the
 	// images to a model that sees asks for no description.
-	var seenGroup func() ([]byte, error)
+	var seenGroup, seenHandoff func() ([]byte, error)
 	// groupUnknown is whether the member the images are first described
 	// for is counted text-only for knowing nothing of it (CallFor.Unknown)
 	groupUnknown := false
@@ -5285,6 +5288,15 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			seenGroup = sync.OnceValues(func() ([]byte, error) {
 				return s.seenBody(withDescribeFor(r.Context(), call.Agent, call.Model, sessionOf(r.Header), groupUnknown), from, body, see)
 			})
+			if handoff != nil {
+				seenHandoff = sync.OnceValues(func() ([]byte, error) {
+					portable, err := handoff()
+					if err != nil {
+						return nil, err
+					}
+					return s.seenBody(withDescribeFor(r.Context(), call.Agent, call.Model, sessionOf(r.Header), groupUnknown), from, portable, see)
+				})
+			}
 		}
 	}
 	if isGroup && seenGroup == nil {
@@ -6402,6 +6414,23 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		var asking, asked, wrote atomic.Int64
 		var nt netTrace // where the try's time went (TryNet)
 		attemptBody := body
+		attemptContext := r.Context()
+		attemptSeen := seenGroup
+		portableTry := handoff != nil && !codexHandoffNative(&c)
+		if portableTry {
+			portable, err := handoff()
+			if err != nil {
+				if !last {
+					skipped = append(skipped, c.label()+": "+err.Error())
+					continue
+				}
+				call.Status, call.Error = maskStatus(err), err.Error()
+				failTo(w, kept, from, call.Status, call.Error)
+				break
+			}
+			attemptBody, attemptSeen = portable, seenHandoff
+			attemptContext = dropAsSent(r).Context()
+		}
 		if from == provider.Responses {
 			// what another sealed, which this one refused earlier in the
 			// conversation, isn't sent to be refused again; its own is
@@ -6416,9 +6445,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		}
 		if isGroup {
 			in := c.imageInput()
-			if seenGroup != nil && s.blindTo(c.p.ID, c.model, in) {
+			if attemptSeen != nil && s.blindTo(c.p.ID, c.model, in) {
 				groupUnknown = in == nil
-				b, err := seenGroup()
+				b, err := attemptSeen()
 				if err != nil {
 					// only an image of the latest turn fails to be described
 					call.Error = "image not described"
@@ -6447,7 +6476,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				}
 				attemptBody = b
 			} else if in != nil && !*in {
-				attemptBody, _ = textOnlyBody(from, body) // omit images in prior turns and tool results
+				attemptBody, _ = textOnlyBody(from, attemptBody) // omit images in prior turns and tool results
 			}
 		}
 		if s.sightRefused(c.p.ID, c.model) && hasImage(from, attemptBody) {
@@ -6861,7 +6890,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		} else {
 			// a stream that fails before anything is said is let go at
 			// once (hw.stop), not read on until the vendor hangs up
-			ctx, stop := context.WithCancel(withWireAt(r.Context(), at))
+			ctx, stop := context.WithCancel(withWireAt(attemptContext, at))
 			if isGroup {
 				ctx = groupTry(ctx)
 			}

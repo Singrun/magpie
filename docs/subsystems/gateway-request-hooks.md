@@ -48,6 +48,24 @@ credentials are not forwarded to the hook. Query extraction keeps original model
 input intact while excluding client environment/instruction notices from recall.
 Empty identity fields must not be interpreted as authenticated user identity.
 
+### Codex checkpoint alternatives
+
+`onCodexHandoff(body, ctx)` can prepare an alternate request for an eligible
+local Codex conversation with an OpenAI checkpoint. Its context has
+`codexHandoff: true`. Return the alternate request with exactly one
+`{type: "magpie_internal_codex_handoff", text: "..."}` input item carrying
+readable context, or return `undefined` when the matching local context is
+unavailable. The alternative must exclude sealed compaction items and keep the
+ordinary model, tool and streaming contract.
+
+The gateway calls this hook separately before filtering routing candidates for
+the checkpoint. Native candidates continue with the original request and its
+reader constraints. Other candidates use the alternative when available.
+The gateway runs its usual late masking on the recovered text and changes the
+internal item to a Responses user message. The same path is used for the
+gateway's automatic compaction summary requests. The alternative hook has
+no completion observer and does not run ordinary request hooks a second time.
+
 `cwd` and `query` come with the facts the gateway reads of a request for
 itself (`hookSaid`), which are read on from the conversation's last request
 (`facts_past.go`, [gateway sessions](gateway-sessions.md)), so a hook costs no

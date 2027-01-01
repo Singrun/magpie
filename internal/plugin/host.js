@@ -2132,7 +2132,7 @@ async function loadPlugins(list, ahead) {
     if (p.gateway) {
       gateway = await import(pathToFileURL(p.gateway).href)
       // a hook that only listens for sign-ins needs no onRequest
-      if (typeof gateway.onRequest !== "function" && typeof gateway.onSignIn !== "function") throw new Error("magpie.hooks exports no onRequest")
+      if (typeof gateway.onRequest !== "function" && typeof gateway.onSignIn !== "function" && typeof gateway.onCodexHandoff !== "function") throw new Error("magpie.hooks exports no request hook")
     }
     let fns = []
     // A gateway-only package needs no OpenCode entry. Mixed packages
@@ -2175,7 +2175,7 @@ async function loadPlugins(list, ahead) {
     }
     for (const x of r.got) hooks.push(x)
     if (r.gateway) gatewayHooks.push({ spec: p.spec, options: p.options ?? {}, declared: declaredOptions(p.target), onRequest: r.gateway.onRequest,
-      onResponse: r.gateway.onResponse, onSignIn: r.gateway.onSignIn,
+      onResponse: r.gateway.onResponse, onSignIn: r.gateway.onSignIn, onCodexHandoff: r.gateway.onCodexHandoff,
       state: { calls: 0, failures: 0, totalMillis: 0, lastOutcome: "idle", lastBytes: 0 } })
     if (!isPi) loaded.push({ spec: p.spec })
   }
@@ -2292,7 +2292,8 @@ async function gatewayBegin(p, signal) {
   const total = AbortSignal.any([signal, run.controller.signal, AbortSignal.timeout(gatewayBudget())])
   for (const h of gatewayHooks) {
     if (total.aborted) break
-    if (typeof h.onRequest !== "function") continue
+    const request = p.context.codexHandoff ? h.onCodexHandoff : h.onRequest
+    if (typeof request !== "function") continue
     const ctl = new AbortController()
     const timer = setTimeout(() => ctl.abort(), gatewayTimeout(h))
     const ownSignal = AbortSignal.any([total, ctl.signal])
@@ -2309,7 +2310,7 @@ async function gatewayBegin(p, signal) {
       // each hook its own copy: ctx.caller is an object, and one hook's
       // change to it reaches no other hook
       const ctx = { ...structuredClone(p.context), options: structuredClone(h.options), state: {}, signal: ownSignal, report }
-      const result = await bounded(Promise.resolve().then(() => h.onRequest(structuredClone(body), ctx)), ownSignal)
+      const result = await bounded(Promise.resolve().then(() => request.call(h, structuredClone(body), ctx)), ownSignal)
       // A hook that returns undefined keeps the body it was given a copy
       // of, so there is nothing of it to check or take.
       if (result !== undefined) {
@@ -2328,7 +2329,7 @@ async function gatewayBegin(p, signal) {
         rewritten = true
         body = next
       }
-      run.plugins.push({ h, ctx })
+      if (!p.context.codexHandoff) run.plugins.push({ h, ctx })
     } catch {
       if (ownSignal.aborted) outcome = signal.aborted ? "cancelled" : "timeout"
       else if (!["unbound", "unauthorized", "unavailable", "invalid"].includes(outcome)) outcome = "error"

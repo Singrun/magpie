@@ -106,6 +106,9 @@ type GatewayContext struct {
 	// x-openai-subagent), and "" for any other: the main conversation,
 	// and a client that doesn't say. Per request, never per session.
 	Kind string `json:"kind"`
+	// CodexHandoff selects the hook for a portable alternative to a native
+	// checkpoint. The ordinary onRequest and onResponse hooks are separate.
+	CodexHandoff bool `json:"codexHandoff,omitempty"`
 	// Caller is the agent the request came from, through any magpies that
 	// passed it on (gwmw.Caller, chat.headers' input.caller); nil, and
 	// absent from ctx, when no agent is known. Agent stays agentOf's.
